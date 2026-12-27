@@ -16,7 +16,7 @@ class MailboxDirectory
 
     public function idFor(string $address): string
     {
-        $cacheKey = 'arco-mail:mailboxes:'.$this->client->keyHash();
+        $cacheKey = $this->cacheKey();
         $cached = $this->cache->get($cacheKey);
         $mailbox = $this->find($cached ?? [], $address);
 
@@ -32,6 +32,16 @@ class MailboxDirectory
         }
 
         return $mailbox['id'];
+    }
+
+    public function forget(): void
+    {
+        $this->cache->forget($this->cacheKey());
+    }
+
+    private function cacheKey(): string
+    {
+        return 'arco-mail:mailboxes:'.$this->client->keyHash();
     }
 
     /**

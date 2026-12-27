@@ -207,3 +207,29 @@ it('calls a mailbox list that is not a list unreadable', function (mixed $data) 
     expect(fn () => Mail::to('a@x.com')->send(new TestMail))
         ->toThrow(TransportException::class, 'unreadable answer');
 })->with(['a string' => ['nope'], 'null' => [null]]);
+
+it('looks the mailbox up again when the cached one is not found, with the same Idempotency-Key', function () {
+    fakeApi(Http::sequence()
+        ->push(['error' => ['code' => 'not_found', 'message' => 'Not found.']], 404)
+        ->push(['id' => 'send-1', 'message_id' => 'x@acme.com'], 201));
+    cache()->put('arco-mail:mailboxes:'.hash('sha256', KEY), [
+        ['id' => 'gone', 'address' => 'facturas@acme.com', 'can_send' => true],
+    ], 600);
+
+    $sent = Mail::to('a@x.com')->send(new TestMail);
+
+    [$first, $second] = array_values(requestsTo('POST'));
+
+    expect($sent->getMessageId())->toBe('send-1')
+        ->and(requestsTo('GET'))->toHaveCount(1)
+        ->and($first->url())->toBe(URL.'/api/v1/mailboxes/gone/messages')
+        ->and($second->url())->toBe(URL.'/api/v1/mailboxes/'.MAILBOX.'/messages')
+        ->and($second->header('Idempotency-Key'))->toBe($first->header('Idempotency-Key'));
+});
+
+it('retries a not found mailbox only once', function () {
+    fakeApi(Http::response(['error' => ['code' => 'not_found', 'message' => 'Not found.']], 404));
+
+    expect(fn () => Mail::to('a@x.com')->send(new TestMail))->toThrow(ArcoMailRefused::class, 'not_found')
+        ->and(requestsTo('POST'))->toHaveCount(2);
+});

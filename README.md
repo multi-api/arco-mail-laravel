@@ -89,3 +89,8 @@ The mailer works inside Laravel's `failover` mailer, in `config/mail.php`:
 Mail sent by the fallback does not go through Arco Mail, so it is not in the mailbox's Sent folder. Any transport
 error moves on to the next mailer, including a refusal such as a daily limit. A timeout can happen after Arco Mail
 accepted the message, and then the fallback sends a second copy.
+
+Laravel also marks a failed transport as dead for the failover mailer's `retry_after` seconds (60 by default). In a
+queue worker, **one refusal sends all the following mail through the fallback** for that time: one message with a
+`from_mismatch` or a From the key cannot send from is enough. That mail skips Arco Mail's limits and is not in Sent.
+If a refusal must be final, do not use `failover`.

@@ -34,11 +34,21 @@ class ArcoMailTransport extends AbstractTransport
         // Symfony has already left Bcc out of what it built and given it a Message-ID.
         $raw = $message->toString();
 
-        $answer = $this->deliver(
-            $this->mailboxes->idFor(($from ?? $envelope->getSender())->getAddress()),
-            $raw,
-            array_values(array_map(fn (Address $recipient) => $recipient->getAddress(), $envelope->getRecipients())),
-        );
+        $address = ($from ?? $envelope->getSender())->getAddress();
+        $recipients = array_values(array_map(fn (Address $recipient) => $recipient->getAddress(), $envelope->getRecipients()));
+        $send = fn (): array => $this->deliver($this->mailboxes->idFor($address), $raw, $recipients);
+
+        try {
+            $answer = $send();
+        } catch (ArcoMailRefused $e) {
+            if ($e->status !== 404 || $e->errorCode !== 'not_found') {
+                throw $e;
+            }
+
+            // The cached mailbox may be gone, or replaced by another with the same address.
+            $this->mailboxes->forget();
+            $answer = $send();
+        }
 
         $message->setMessageId($answer['id']);
 
