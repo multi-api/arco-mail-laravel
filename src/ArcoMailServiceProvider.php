@@ -2,10 +2,10 @@
 
 namespace Multiapi\ArcoMail;
 
+use Illuminate\Http\Client\Factory;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\ServiceProvider;
 use InvalidArgumentException;
-use LogicException;
 
 class ArcoMailServiceProvider extends ServiceProvider
 {
@@ -26,12 +26,23 @@ class ArcoMailServiceProvider extends ServiceProvider
             __DIR__.'/../config/arco-mail.php' => config_path('arco-mail.php'),
         ], 'arco-mail-config');
 
-        Mail::extend('arcomail', function (): never {
+        Mail::extend('arcomail', function (array $config = []): ArcoMailTransport {
             if (blank(config('arco-mail.key'))) {
                 throw new InvalidArgumentException('The arcomail mailer needs an API key: set ARCO_MAIL_KEY.');
             }
 
-            throw new LogicException('The arcomail transport is not implemented yet.');
+            $client = new ArcoMailClient(
+                $this->app->make(Factory::class),
+                config('arco-mail.url'),
+                config('arco-mail.key'),
+                (int) ($config['timeout'] ?? config('arco-mail.timeout')),
+            );
+
+            return new ArcoMailTransport($client, new MailboxDirectory(
+                $client,
+                $this->app->make('cache')->store(),
+                (int) config('arco-mail.mailbox_cache_seconds'),
+            ));
         });
     }
 }
