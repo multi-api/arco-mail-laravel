@@ -5,6 +5,7 @@ namespace Multiapi\ArcoMail;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Client\Response;
 use SensitiveParameter;
 use Symfony\Component\Mailer\Exception\TransportException;
@@ -27,7 +28,9 @@ class ArcoMailClient
     /** @return list<array{id: string, address: string, can_send: bool}> */
     public function mailboxes(): array
     {
-        return $this->call(fn (PendingRequest $request) => $request->get('api/v1/mailboxes'), ['data'])['data'];
+        $data = $this->call(fn (PendingRequest $request) => $request->get('api/v1/mailboxes'), ['data'])['data'];
+
+        return is_array($data) ? $data : throw $this->unreadable(200);
     }
 
     /**
@@ -61,6 +64,42 @@ class ArcoMailClient
             ]), ['id', 'message_id']);
     }
 
+    /**
+     * Uploads a message too large for the request body to the presigned form Arco Mail gives.
+     *
+     * @return string the upload id to send it by
+     */
+    public function upload(string $raw): string
+    {
+        $upload = $this->call(
+            fn (PendingRequest $request) => $request->post('api/v1/uploads', ['size' => strlen($raw)]),
+            ['id', 'url', 'fields'],
+        );
+
+        if (! is_string($upload['id']) || ! is_string($upload['url']) || ! is_array($upload['fields'])) {
+            throw $this->unreadable(201);
+        }
+
+        $fields = [];
+
+        foreach ($upload['fields'] as $name => $value) {
+            $fields[] = ['name' => $name, 'contents' => $value];
+        }
+
+        // A request of its own: the storage never gets the API key. It ignores whatever follows the file.
+        $response = $this->attempt(fn () => $this->http
+            ->timeout($this->timeout)
+            ->withoutRedirecting()
+            ->attach('file', $raw, 'message.eml')
+            ->post($upload['url'], $fields), 'Could not upload the message for Arco Mail');
+
+        if (! $response->successful()) {
+            throw new TransportException("Could not upload the message for Arco Mail (HTTP {$response->status()}).");
+        }
+
+        return $upload['id'];
+    }
+
     private function messagesPath(string $mailboxId): string
     {
         return 'api/v1/mailboxes/'.rawurlencode($mailboxId).'/messages';
@@ -80,12 +119,7 @@ class ArcoMailClient
             ->timeout($this->timeout)
             ->withoutRedirecting();
 
-        try {
-            $response = $send($request);
-        } catch (ConnectionException $e) {
-            // Not chained: the previous exception holds the request, and with it the key.
-            throw new TransportException('Could not reach Arco Mail: '.$this->redact($e->getMessage()));
-        }
+        $response = $this->attempt(fn () => $send($request), 'Could not reach Arco Mail');
 
         $body = $response->json();
 
@@ -98,10 +132,31 @@ class ArcoMailClient
         }
 
         if (! is_array($body) || array_diff($expected, array_keys($body)) !== []) {
-            throw new TransportException("Arco Mail gave an unreadable answer ({$response->status()}): check ARCO_MAIL_URL.");
+            throw $this->unreadable($response->status());
         }
 
         return $body;
+    }
+
+    /**
+     * Neither exception is chained: each holds the request or the answer, and with them the key or the body.
+     *
+     * @param  callable(): Response  $send
+     */
+    private function attempt(callable $send, string $failure): Response
+    {
+        try {
+            return $send();
+        } catch (ConnectionException $e) {
+            throw new TransportException("{$failure}: ".$this->redact($e->getMessage()));
+        } catch (RequestException $e) {
+            throw new TransportException("{$failure} (HTTP {$e->response->status()}).");
+        }
+    }
+
+    private function unreadable(int $status): TransportException
+    {
+        return new TransportException("Arco Mail gave an unreadable answer ({$status}): check ARCO_MAIL_URL.");
     }
 
     private function redact(string $text): string

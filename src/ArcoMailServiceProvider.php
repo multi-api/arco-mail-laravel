@@ -42,7 +42,7 @@ class ArcoMailServiceProvider extends ServiceProvider
                 $client,
                 $this->app->make('cache')->store(),
                 (int) config('arco-mail.mailbox_cache_seconds'),
-            ));
+            ), (int) config('arco-mail.direct_max_bytes'));
         });
     }
 }

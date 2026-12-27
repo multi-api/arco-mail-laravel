@@ -20,7 +20,8 @@ class MailboxDirectory
         $cached = $this->cache->get($cacheKey);
         $mailbox = $this->find($cached ?? [], $address);
 
-        if ($mailbox === null) {
+        // Also when it may not send: the permission may have been granted since the list was cached.
+        if ($mailbox === null || ! $mailbox['can_send']) {
             $mailboxes = $this->client->mailboxes();
             $this->cache->put($cacheKey, $mailboxes, $this->ttl);
             $mailbox = $this->find($mailboxes, $address);

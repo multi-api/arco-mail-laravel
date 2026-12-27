@@ -1,10 +1,12 @@
 <?php
 
+use GuzzleHttp\Psr7\Response as Psr7Response;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request;
+use Illuminate\Http\Client\RequestException;
+use Illuminate\Http\Client\Response;
 use Illuminate\Mail\Events\MessageSent;
-use Illuminate\Mail\Mailable;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Mail;
@@ -16,66 +18,7 @@ use Symfony\Component\Mailer\Exception\TransportException;
 use Symfony\Component\Mime\Address;
 use Symfony\Component\Mime\RawMessage;
 
-const KEY = 'test-key-not-real';
-const URL = 'https://mail.example.test';
-const MAILBOX = '0b6f1c2e-0000-4000-8000-000000000001';
-
-class TestMail extends Mailable
-{
-    public function __construct(public string $sender = 'facturas@acme.com') {}
-
-    public function build(): static
-    {
-        return $this->from($this->sender)->subject('Factura de diciembre')->html('<p>Hola</p>');
-    }
-}
-
-beforeEach(function () {
-    config([
-        'arco-mail.key' => KEY,
-        'arco-mail.url' => URL.'/',
-        'cache.default' => 'array',
-        'mail.default' => 'arcomail',
-    ]);
-
-    Http::preventStrayRequests();
-});
-
-function fakeApi(mixed $send = null, ?array $mailboxes = null): void
-{
-    Http::fake([
-        URL.'/api/v1/mailboxes' => Http::response(['data' => $mailboxes ?? [
-            ['id' => MAILBOX, 'address' => 'facturas@acme.com', 'can_read' => true, 'can_send' => true],
-            ['id' => 'read-only', 'address' => 'lectura@acme.com', 'can_read' => true, 'can_send' => false],
-        ]]),
-        URL.'/api/v1/mailboxes/*/messages' => $send ?? Http::response(
-            ['id' => 'send-1', 'mailbox_id' => MAILBOX, 'status' => 'queued', 'message_id' => 'x@acme.com'], 201,
-        ),
-    ]);
-}
-
-function requestsTo(string $method): array
-{
-    return Http::recorded(fn (Request $request) => $request->method() === $method)
-        ->map(fn (array $pair) => $pair[0])
-        ->all();
-}
-
-function part(Request $request, string $name): array
-{
-    return array_values(array_filter($request->data(), fn (array $part) => $part['name'] === $name));
-}
-
-function thrownBy(Closure $callback): Throwable
-{
-    try {
-        $callback();
-    } catch (Throwable $e) {
-        return $e;
-    }
-
-    throw new RuntimeException('Nothing was thrown.');
-}
+beforeEach(fn () => setUpArcoMail());
 
 it('is the default mailer with MAIL_MAILER=arcomail', function () {
     $transport = Mail::mailer()->getSymfonyTransport();
@@ -235,3 +178,32 @@ it('sends an uploaded message by its upload id', function () {
         ->and($post->header('Idempotency-Key'))->toBe(['abc@acme.com'])
         ->and($post->header('Authorization'))->toBe(['Bearer '.KEY]);
 });
+
+it('refetches once before refusing a mailbox cached as not sendable', function () {
+    fakeApi();
+    cache()->put('arco-mail:mailboxes:'.hash('sha256', KEY), [
+        ['id' => MAILBOX, 'address' => 'facturas@acme.com', 'can_send' => false],
+    ], 600);
+
+    Mail::to('a@x.com')->send(new TestMail);
+
+    expect(requestsTo('GET'))->toHaveCount(1)
+        ->and(requestsTo('POST'))->toHaveCount(1);
+});
+
+it('turns a request exception into a transport exception without the key or body', function () {
+    fakeApi(fn () => throw new RequestException(new Response(new Psr7Response(500, [], 'secret-body '.KEY))));
+
+    $e = thrownBy(fn () => Mail::to('a@x.com')->send(new TestMail));
+
+    expect($e)->toBeInstanceOf(TransportException::class)
+        ->and((string) $e)->toContain('500')->not->toContain(KEY)->not->toContain('secret-body')
+        ->and($e->getPrevious())->toBeNull();
+});
+
+it('calls a mailbox list that is not a list unreadable', function (mixed $data) {
+    Http::fake([URL.'/api/v1/mailboxes' => Http::response(['data' => $data])]);
+
+    expect(fn () => Mail::to('a@x.com')->send(new TestMail))
+        ->toThrow(TransportException::class, 'unreadable answer');
+})->with(['a string' => ['nope'], 'null' => [null]]);
