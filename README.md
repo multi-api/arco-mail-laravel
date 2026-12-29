@@ -6,15 +6,22 @@ mailboxes (see [Receiving mail](#receiving-mail)).
 
 ## Install
 
-The package is installed from a local path. In the application's `composer.json`:
+The package lives in the private repository `multi-api/arco-mail-laravel` on GitHub. In the application's
+`composer.json`:
 
 ```json
-"repositories": [{"type": "path", "url": "../arco-mail-laravel"}]
+"repositories": [{"type": "vcs", "url": "https://github.com/multi-api/arco-mail-laravel.git"}]
 ```
 
 ```bash
-composer require multiapi/arco-mail-laravel:@dev
+composer require multiapi/arco-mail-laravel:^1.0
 ```
+
+Composer needs read access to the repository wherever it runs, deploy servers and CI included: a GitHub token
+(`composer config --global github-oauth.github.com <token>`) or a deploy key with an SSH URL.
+
+To work on the package next to an application, use a path repository instead, `{"type": "path", "url":
+"../arco-mail-laravel"}`, and require `@dev`.
 
 In `.env`:
 
