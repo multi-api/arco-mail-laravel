@@ -100,6 +100,61 @@ class ArcoMailClient
         return $upload['id'];
     }
 
+    /**
+     * One page of the mailbox's message feed, in the order the messages were stored.
+     *
+     * @return array{items: list<array<string, mixed>>, next_cursor: string|null, has_more: bool}
+     */
+    public function messages(string $mailboxId, ?string $after, int $limit = 100): array
+    {
+        $query = array_filter(['after' => $after, 'limit' => $limit], fn ($value) => $value !== null);
+
+        $page = $this->call(
+            fn (PendingRequest $request) => $request->get($this->messagesPath($mailboxId), $query),
+            ['items', 'next_cursor', 'has_more'],
+        );
+
+        $items = $page['items'];
+        $valid = is_array($items) && array_is_list($items)
+            && ($page['next_cursor'] === null || is_string($page['next_cursor']))
+            && is_bool($page['has_more']);
+
+        foreach ($valid ? $items : [] as $item) {
+            $valid = $valid && is_array($item) && is_string($item['id'] ?? null);
+        }
+
+        return $valid ? $page : throw $this->unreadable(200);
+    }
+
+    /** The message as it arrived (message/rfc822). */
+    public function raw(string $mailboxId, string $messageId): string
+    {
+        return $this->download($this->messagePath($mailboxId, $messageId).'/raw');
+    }
+
+    /** The decoded bytes of the attachment with that index in the feed. */
+    public function attachment(string $mailboxId, string $messageId, int $index): string
+    {
+        return $this->download($this->messagePath($mailboxId, $messageId).'/attachments/'.$index);
+    }
+
+    /** Marks the message as processed for this key. Repeating it is safe. */
+    public function markProcessed(string $mailboxId, string $messageId): void
+    {
+        $this->call(fn (PendingRequest $request) => $request->post($this->messagePath($mailboxId, $messageId).'/processed'), ['data']);
+    }
+
+    /** Takes this key's processed mark off the message. Repeating it is safe. */
+    public function unmarkProcessed(string $mailboxId, string $messageId): void
+    {
+        $this->call(fn (PendingRequest $request) => $request->delete($this->messagePath($mailboxId, $messageId).'/processed'), ['data']);
+    }
+
+    private function messagePath(string $mailboxId, string $messageId): string
+    {
+        return $this->messagesPath($mailboxId).'/'.rawurlencode($messageId);
+    }
+
     private function messagesPath(string $mailboxId): string
     {
         return 'api/v1/mailboxes/'.rawurlencode($mailboxId).'/messages';
@@ -112,6 +167,28 @@ class ArcoMailClient
      */
     private function call(callable $send, array $expected): array
     {
+        $response = $this->request($send);
+        $body = $response->json();
+
+        if (! is_array($body) || array_diff($expected, array_keys($body)) !== []) {
+            throw $this->unreadable($response->status());
+        }
+
+        return $body;
+    }
+
+    private function download(string $path): string
+    {
+        return $this->request(fn (PendingRequest $request) => $request->replaceHeaders(['Accept' => '*/*'])->get($path))->body();
+    }
+
+    /**
+     * Sends an API request and throws unless it succeeded.
+     *
+     * @param  callable(PendingRequest): Response  $send
+     */
+    private function request(callable $send): Response
+    {
         // A redirect is an error: following one would turn a send into a GET.
         $request = $this->http->baseUrl($this->url)
             ->withToken($this->key)
@@ -121,21 +198,19 @@ class ArcoMailClient
 
         $response = $this->attempt(fn () => $send($request), 'Could not reach Arco Mail');
 
-        $body = $response->json();
-
         if (! $response->successful()) {
+            $body = $response->json();
+            $retryAfter = $response->header('Retry-After');
+
             throw new ArcoMailRefused(
                 $response->status(),
                 $this->redact((string) (data_get($body, 'error.code') ?? 'http_error')),
                 $this->redact((string) (data_get($body, 'error.message') ?? $response->reason())),
+                ctype_digit($retryAfter) ? (int) $retryAfter : null,
             );
         }
 
-        if (! is_array($body) || array_diff($expected, array_keys($body)) !== []) {
-            throw $this->unreadable($response->status());
-        }
-
-        return $body;
+        return $response;
     }
 
     /**

@@ -11,6 +11,8 @@ class ArcoMailRefused extends TransportException
         public readonly int $status,
         public readonly string $errorCode,
         string $message,
+        /** Seconds to wait, from the Retry-After header of a 429. */
+        public readonly ?int $retryAfter = null,
     ) {
         parent::__construct("Arco Mail refused the request ({$status} {$errorCode}): {$message}", $status);
     }
