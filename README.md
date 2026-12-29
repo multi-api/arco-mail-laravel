@@ -1,7 +1,8 @@
 # Arco Mail for Laravel
 
-A Laravel mail transport that sends through the Arco Mail API. Mailables, notifications and queued mail work as they
-do with any other mailer.
+Sends and receives mail through the Arco Mail API. Sending is a Laravel mail transport: mailables, notifications and
+queued mail work as they do with any other mailer. Receiving fires a Laravel event for each message that reaches your
+mailboxes (see [Receiving mail](#receiving-mail)).
 
 ## Install
 
@@ -94,3 +95,170 @@ Laravel also marks a failed transport as dead for the failover mailer's `retry_a
 queue worker, **one refusal sends all the following mail through the fallback** for that time: one message with a
 `from_mismatch` or a From the key cannot send from is enough. That mail skips Arco Mail's limits and is not in Sent.
 If a refusal must be final, do not use `failover`.
+
+## Receiving mail
+
+The package fires `Multiapi\ArcoMail\Events\ArcoMailReceived` once for each new message in the mailboxes it reads.
+It finds them in the mailbox's message feed (`GET /api/v1/mailboxes/{mailbox}/messages`), which it reads in two ways:
+
+- **The webhook.** Arco Mail posts `message.received` to your application. The package checks the signature, answers
+  at once and queues a job that reads the feed of that mailbox.
+- **`php artisan arco-mail:sync`**, on a schedule. It reads the same feed, so a webhook that never arrived loses
+  nothing.
+
+Both read from the same saved cursor and record each message that fired its event, so a message fires once, whichever
+way finds it first.
+
+### Setup
+
+Publish and run the migration, which adds two tables:
+
+```bash
+php artisan vendor:publish --tag=arco-mail-migrations
+```
+
+```bash
+php artisan migrate
+```
+
+In `.env`:
+
+```ini
+ARCO_MAIL_KEY=your-api-key
+ARCO_MAIL_URL=https://arcomail.app
+# The key's webhook secret, from Arco Mail
+ARCO_MAIL_WEBHOOK_SECRET=whsec_...
+# Optional: mailbox ids or addresses to read, comma-separated. Empty: every mailbox the key can read
+ARCO_MAIL_MAILBOXES=dte@acme.com
+```
+
+In Arco Mail, set the key's webhook URL to `https://your-app.example/arco-mail/webhook`.
+
+Schedule the sync, in `routes/console.php`:
+
+```php
+use Illuminate\Support\Facades\Schedule;
+
+Schedule::command('arco-mail:sync')->everyFiveMinutes()->withoutOverlapping();
+```
+
+Run a queue worker: the webhook's jobs, and your listener if it is queued, run there.
+
+The first sync of a mailbox reads it from its first message and fires an event for every message it holds. To start
+from now instead, run this once before anything else reads the mailbox:
+
+```bash
+php artisan arco-mail:sync --skip-existing
+```
+
+### A listener
+
+The event carries the message's entry in the feed (`$event->message`: subject, sender, recipients, folder, labels,
+attachments) and downloads what you need. This listener processes the XML attachments of each message and then marks
+it as processed:
+
+```php
+namespace App\Listeners;
+
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Multiapi\ArcoMail\Events\ArcoMailReceived;
+
+class ImportXmlAttachments implements ShouldQueue
+{
+    public function handle(ArcoMailReceived $event): void
+    {
+        if (! in_array($event->folder, ['inbox', 'custom'], true)) {
+            return;
+        }
+
+        foreach ($event->attachments() as $attachment) {
+            $isXml = str_ends_with(strtolower($attachment['filename'] ?? ''), '.xml')
+                || in_array($attachment['content_type'], ['text/xml', 'application/xml'], true);
+
+            if ($isXml) {
+                $xml = $event->attachment($attachment);   // the decoded bytes
+
+                // ... import $xml
+            }
+        }
+
+        $event->markProcessed();
+    }
+}
+```
+
+Laravel finds the listener by its type hint. Make it `ShouldQueue`: the event is fired by the sync, and a listener that
+throws stops the sync of that mailbox until the next run (which then fires that message again). A queued listener's
+failures stay in the queue, where `queue:retry` runs them again.
+
+What the event offers:
+
+| | |
+|---|---|
+| `$event->mailboxId`, `$event->messageId` | the ids in Arco Mail |
+| `$event->folder`, `$event->folderId` | `inbox`, `spam`, `trash` or `custom` when the feed was read; `folderId` for `custom` |
+| `$event->subject()`, `$event->from()` | the subject and the sender's address |
+| `$event->attachments()` | `index`, `filename`, `content_type` (as the sender declared it) and `size_bytes`; never inline parts |
+| `$event->raw()` | the whole message as it arrived (`message/rfc822`) |
+| `$event->attachment($indexOrEntry)` | the decoded bytes of one attachment |
+| `$event->markProcessed()`, `unmarkProcessed()` | the API key's own mark; people reading the mailbox see no change, and the message is not marked as read |
+
+A download that fails throws `Multiapi\ArcoMail\ArcoMailRefused`: `409 quarantined` for a message that carried a
+virus, `503 unavailable` to try again later.
+
+### Folders
+
+Messages in `sent` and `quarantine` fire no event by default (`receive.skip_folders` in the configuration); quarantined
+messages cannot be downloaded. The folder is the one the message is in when the feed is read, and a message that later
+moves does not fire again. `custom` is a folder a person made: keep its id, not its name.
+
+### Timing
+
+A message appears in the feed about one minute after Arco Mail stores it. The webhook's job therefore waits: the
+webhooks of a mailbox within the same 30 seconds share one job, which runs 90 seconds (`webhook.feed_lag`) after that
+window ends. Expect the event two to three minutes after the mail arrives; without the webhook, at the next sync.
+
+### The webhook
+
+`POST /{prefix}/webhook`, `arco-mail/webhook` by default. The signature is checked against the raw body and a time
+within 300 seconds of your clock; a bad one gets `401`. Each delivery id is remembered in the cache for 25 hours, and a
+repeat is answered `204` without doing anything again. A delivery whose handling failed (the queue was down, say) gets
+`500`, and Arco Mail retries it.
+
+Every verified delivery also fires `Multiapi\ArcoMail\Events\ArcoMailWebhookReceived` with its `deliveryId`, `event`,
+`data` and `createdAt`, including the `send.*` events of mail you sent. It is fired during the request: make its
+listeners queued.
+
+The route uses no middleware group, so it needs no session or CSRF token. Its settings:
+
+| `.env` | Configuration | Default |
+|---|---|---|
+| `ARCO_MAIL_WEBHOOK_ENABLED` | `webhook.enabled` | `true`; `false` registers no route (the sync still works) |
+| `ARCO_MAIL_WEBHOOK_SECRET` | `webhook.secret` | none; the route answers `500` without it |
+| `ARCO_MAIL_WEBHOOK_PREFIX` | `webhook.prefix` | `arco-mail` |
+| | `webhook.middleware` | `[]` |
+| | `webhook.feed_lag` | `90` seconds |
+
+### Where the package keeps its place
+
+The feed's cursor of each mailbox is in the `arco_mail_cursors` table, and each message that fired its event in
+`arco_mail_messages`, kept for 30 days (`receive.remember_days`) and pruned by the sync. They are in the database, not
+the cache, because losing them would replay a mailbox from its first message: clearing or evicting the cache must
+not do that. A page read twice, after a failure, fires nothing again for the messages it already fired.
+
+| `.env` | Configuration | Default |
+|---|---|---|
+| `ARCO_MAIL_MAILBOXES` | `receive.mailboxes` | every mailbox the key can read |
+| `ARCO_MAIL_DB_CONNECTION` | `receive.connection` | the default connection |
+| `ARCO_MAIL_QUEUE_CONNECTION`, `ARCO_MAIL_QUEUE` | `receive.queue_connection`, `receive.queue` | the defaults |
+| | `receive.skip_folders` | `['sent', 'quarantine']` |
+| | `receive.page_size` | `100` |
+
+The cache must support locks (Redis, database, file or array): a sync takes one per mailbox, and a second sync of the
+same mailbox is skipped while it runs.
+
+### Errors and limits
+
+The API allows 600 requests a minute per key. A sync that is refused (a `429`, a mailbox the key may no longer read)
+reports it, keeps its cursor, goes on with the other mailboxes and exits with a failure; the next run starts again from
+the same cursor. The webhook's job is retried after the `Retry-After` of a `429` or after a `503`.
