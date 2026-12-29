@@ -6,22 +6,11 @@ mailboxes (see [Receiving mail](#receiving-mail)).
 
 ## Install
 
-The package lives in the private repository `multi-api/arco-mail-laravel` on GitHub. In the application's
-`composer.json`:
-
-```json
-"repositories": [{"type": "vcs", "url": "https://github.com/multi-api/arco-mail-laravel.git"}]
-```
-
 ```bash
-composer require multiapi/arco-mail-laravel:^1.0
+composer require multiapi/arco-mail-laravel
 ```
 
-Composer needs read access to the repository wherever it runs, deploy servers and CI included: a GitHub token
-(`composer config --global github-oauth.github.com <token>`) or a deploy key with an SSH URL.
-
-To work on the package next to an application, use a path repository instead, `{"type": "path", "url":
-"../arco-mail-laravel"}`, and require `@dev`.
+It needs PHP 8.3 and Laravel 13, and an API key created in Arco Mail.
 
 In `.env`:
 
@@ -269,3 +258,7 @@ same mailbox is skipped while it runs.
 The API allows 600 requests a minute per key. A sync that is refused (a `429`, a mailbox the key may no longer read)
 reports it, keeps its cursor, goes on with the other mailboxes and exits with a failure; the next run starts again from
 the same cursor. The webhook's job is retried after the `Retry-After` of a `429` or after a `503`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

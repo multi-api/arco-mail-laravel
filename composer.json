@@ -2,7 +2,7 @@
     "name": "multiapi/arco-mail-laravel",
     "description": "Send and receive mail through the Arco Mail API from Laravel.",
     "type": "library",
-    "license": "proprietary",
+    "license": "MIT",
     "require": {
         "php": "^8.3",
         "illuminate/cache": "^13.0",
